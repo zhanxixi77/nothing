@@ -114,8 +114,29 @@ function notify(title, body, push) {
   localNotify(title, body);
 }
 
+
+// 面板网络失败每 5 秒重试，最多重试 20 次（约 100 秒）；只重试面板接口，通知推送不重试
+let PANEL_FAIL_NOTIFIED = false;
+function panelRetry(url, attemptFn) {
+  if (!url || url.indexOf("/api/v1/") < 0) return attemptFn();
+  let tries = 0;
+  const firstFail = (reason) => {
+    if (PANEL_FAIL_NOTIFIED) return;
+    PANEL_FAIL_NOTIFIED = true;
+    notify("❌ 京东 CK 上传失败", "👤 账号：" + (CURRENT_PIN || "未知账号") + "\n⚠️ 原因：" + reason + "\n💡 说明：后台每 5 秒重试一次，最多 20 次\n🕐 时间：" + nowText());
+  };
+  const run = () => attemptFn().then((r) => {
+    if (r && r.status >= 500 && tries < 20) { firstFail("面板返回 " + r.status); tries++; return new Promise((res) => setTimeout(res, 5000)).then(run); }
+    return r;
+  }, (e) => {
+    if (tries < 20) { firstFail(String(e && e.message ? e.message : e)); tries++; return new Promise((res) => setTimeout(res, 5000)).then(run); }
+    throw e;
+  });
+  return run();
+}
+
 function httpPost(url, headers, body) {
-  return new Promise((resolve, reject) => {
+  return panelRetry(url, () => new Promise((resolve, reject) => {
     if (typeof $task !== "undefined") {
       $task.fetch({ url, method: "POST", headers, body }).then(
         (resp) => resolve({ status: resp.statusCode, body: resp.body }),
@@ -129,13 +150,13 @@ function httpPost(url, headers, body) {
     } else {
       reject(new Error("不支持的运行环境"));
     }
-  });
+  }));
 }
 
 
 
 function httpReq(method, url, headers, body) {
-  return new Promise((resolve, reject) => {
+  return panelRetry(url, () => new Promise((resolve, reject) => {
     if (typeof $task !== "undefined") {
       $task.fetch({ url, method, headers, body }).then(
         (resp) => resolve({ status: resp.statusCode, body: resp.body }),
@@ -147,7 +168,7 @@ function httpReq(method, url, headers, body) {
         if (err) reject(err); else resolve({ status: resp.status, body: data });
       });
     } else reject(new Error("不支持的运行环境"));
-  });
+  }));
 }
 
 function canonicalPin(pin) {
@@ -170,25 +191,68 @@ function headerGet(headers, name) {
   return "";
 }
 
+function decodeLayers(s) {
+  let out = String(s || "");
+  for (let i = 0; i < 3; i++) {
+    try {
+      const d = decodeURIComponent(out);
+      if (d === out) break;
+      out = d;
+    } catch (e) { break; }
+  }
+  return out;
+}
+
 function bodyField(body, name) {
   if (!body || typeof body !== "string") return "";
-  // 表单格式 name=value& 或 JSON "name":"value"
+  // 表单格式 name=value& 或 JSON "name":"value"（含被反斜杠转义的 JSON）
   let m = body.match(new RegExp("(?:^|[&?])" + name + "=([^&]+)"));
   if (m) {
     try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
   }
-  m = body.match(new RegExp('"' + name + '"\\s*:\\s*"([^"]+)"'));
-  if (m) return m[1];
+  m = body.match(new RegExp('\\\\?"' + name + '\\\\?"\\s*:\\s*\\\\?"([^"\\\\]+)\\\\?"'));
+  if (m) {
+    try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+  }
   return "";
 }
 
-// 设备信息必须是明文：密文（长串 base64/十六进制、无空格无字母组合）直接丢弃
+// 设备字段可能在请求头、多层 URL 编码的请求体或拼接字段里
+function deviceField(headers, body, hay, name) {
+  let v = headerGet(headers, name) || headerGet(headers, name.replace(/_/g, "-"));
+  for (const text of [body, decodeLayers(body), hay]) {
+    if (v) break;
+    v = bodyField(text, name);
+  }
+  return String(v || "").trim();
+}
+
+// 设备信息必须是明文：密文（长串 base64/十六进制、R4iS 开头）直接丢弃
 function isPlainDevice(s) {
   if (!s || s.length > 40) return false;
-  if (!/^[A-Za-z0-9][A-Za-z0-9 ._\-]*$/.test(s)) return false;
+  if (/^R4iS/i.test(s)) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9 .,_\-]*$/.test(s)) return false;
   if (/^[A-Fa-f0-9]{24,}$/.test(s)) return false;
   if (/^[A-Za-z0-9+/=]{24,}$/.test(s) && !s.includes(" ")) return false;
   return /[A-Za-z]/.test(s);
+}
+
+// 从京东 App UA 提取明文机型：优先 model/xxx，其次 WebKit 设备段或 iPhone/iPad 机型码
+function uaModel(ua) {
+  const patterns = [
+    /(?:^|;\s*)model\/([^;]+)/i,
+    /(?:^|;\s*)M\/([^;]+)/i,
+    /Android[^;]*;\s*([^;]+?)\s+Build\//i,
+    /(?:^|;\s*)((?:iphone|ipad)\d+,\d+)(?:;|$)/i,
+  ];
+  for (const re of patterns) {
+    const m = String(ua || "").match(re);
+    if (!m) continue;
+    let s = m[1].trim().replace(/^model\//i, "");
+    s = s.split(/\s+(?:network|addressid|aid|oaid|osVer|appBuild)\//i)[0].trim();
+    if (isPlainDevice(s)) return s;
+  }
+  return "";
 }
 
 // uuid 规范化为 32 位十六进制：已是该格式则保留，
@@ -230,8 +294,8 @@ function extractAll(headers, body, url) {
     uuid: headerGet(headers, "uuid") || bodyField(body, "uuid"),
     "x-api-eid-token": headerGet(headers, "x-api-eid-token") || bodyField(body, "eid"),
     "wg-sdk-token": headerGet(headers, "wg-sdk-token"),
-    d_brand: bodyField(body, "d_brand"),
-    d_model: bodyField(body, "d_model"),
+    d_brand: deviceField(headers, body, hay, "d_brand"),
+    d_model: deviceField(headers, body, hay, "d_model"),
     osVersion: bodyField(body, "osVersion"),
     build: bodyField(body, "build"),
     clientVersion: bodyField(body, "clientVersion"),
@@ -285,14 +349,25 @@ function extractAll(headers, body, url) {
   if (!isPlainDevice(fields.d_brand)) fields.d_brand = "";
   if (!isPlainDevice(fields.d_model)) fields.d_model = "";
   if (!fields.d_model && ua) {
-    const seg = ua.split(";").map((s) => s.trim()).filter((s) =>
-      isPlainDevice(s) && s.includes(" ") &&
-      !/^(jdapp|android|iphone|ipad|M\/|appBuild)/i.test(s) && !/^[\d.]+$/.test(s));
-    if (seg.length) fields.d_model = seg[seg.length - 1];
+    fields.d_model = uaModel(ua);
+    // 兼容远端旧逻辑：UA 中独立分段的明文机型（如 "vivo y23l"）兜底
+    if (!fields.d_model) {
+      const seg = ua.split(";").map((s) => s.trim()).filter((s) =>
+        isPlainDevice(s) && (s.includes(" ") || /^(iphone|ipad)\d+,\d+$/i.test(s)) &&
+        !/^(jdapp|android|M\/|appBuild)/i.test(s) && !/^[\d.]+$/.test(s));
+      if (seg.length) fields.d_model = seg[seg.length - 1];
+    }
   }
   if (!fields.d_brand) {
-    if (isPlainDevice(fields.partner)) fields.d_brand = fields.partner;
-    else if (fields.d_model) fields.d_brand = fields.d_model.split(" ")[0];
+    const brandFromModel = fields.d_model && fields.d_model.includes(" ")
+      ? fields.d_model.split(" ")[0] : "";
+    if (isPlainDevice(fields.partner) && !/^(jingdong|jd)$/i.test(fields.partner)) {
+      fields.d_brand = fields.partner;
+    } else if (isPlainDevice(brandFromModel)) {
+      fields.d_brand = brandFromModel;
+    } else if (isPlainDevice(fields.partner)) {
+      fields.d_brand = fields.partner;
+    }
   }
 
   // UA 里能补的字段
