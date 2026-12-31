@@ -1,8 +1,1 @@
-#!name=京东CK·呆呆·小火箭企业微信
-#!desc=导入后编辑模块，把 argument 里的面板信息和企业微信群机器人 Webhook 改成你自己的。地址中的 & 要写成 %26。
 
-[Script]
-jd_full_upload = type=http-request, pattern=^https://(api\.m\.jd\.com|qiwei-front\.jdl\.com)/, requires-body=true, max-size=1048576, timeout=15, script-path=https://gh-proxy.com/https://raw.githubusercontent.com/zhurui360-dot/jd-ck-module/main/daidai/shadowrocket/jd_ck_to_daidai_shadowrocket_webhook.js?v=3, argument=panel_url=http://你的面板IP:5700&app_key=xxx&app_secret=xxx&wecom_webhook_url=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key
-
-[MITM]
-hostname = %APPEND% api.m.jd.com, qiwei-front.jdl.com
