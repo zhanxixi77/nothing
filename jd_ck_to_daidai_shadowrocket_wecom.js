@@ -1,4 +1,4 @@
-// 京东全参数抓取并上传呆呆面板（适配 JDOOOK 脚本库）
+// 京东全参数抓取并上传呆呆面板（适配 JDOOOK 脚本库）2026.12.31.23.21
 // 适用于 FlClash / Surge / Shadowrocket / Loon / Quantumult X 的 http-request 脚本
 // JDOOOK 需要的不只是 pt_key/pt_pin，还要 UA、uuid、eid_token 等设备指纹，
 // 本脚本从 api.m.jd.com 原生请求里把这些字段一起提取，拼成 JDOOOK 认的格式
@@ -11,9 +11,6 @@ let APP_SECRET = "在这里填 app_secret";
 let WEBHOOK_URL = "";
 // 企业微信群机器人 Webhook 地址（留空则使用上面的通用 WEBHOOK_URL）
 let WECOM_WEBHOOK_URL = "";
-// 手动指定明文设备型号/品牌（自动抓取失败时的兜底，例如 iPhone16,2 / V2231A / vivo y23l）
-let MANUAL_D_MODEL = "";
-let MANUAL_D_BRAND = "";
 
 // 也可以在 FlClash 模块参数里配置（推荐，换脚本不用重填）：
 // panel_url=https://你的面板&app_key=xxx&app_secret=xxx
@@ -29,8 +26,6 @@ if (typeof $argument !== "undefined" && $argument) {
   if (pick("app_secret")) APP_SECRET = pick("app_secret");
   if (pick("webhook_url")) WEBHOOK_URL = pick("webhook_url");
   if (pick("wecom_webhook_url")) WECOM_WEBHOOK_URL = pick("wecom_webhook_url");
-  if (pick("d_model")) MANUAL_D_MODEL = pick("d_model");
-  if (pick("d_brand")) MANUAL_D_BRAND = pick("d_brand");
 }
 
 // v3：换上带面板侧去重的版本后，旧的去重记录不能挡住第一次清理，
@@ -46,8 +41,6 @@ if (typeof $prefs !== "undefined") {
   if (pv("jd_client_secret")) APP_SECRET = pv("jd_client_secret");
   if (pv("jd_webhook_url")) WEBHOOK_URL = pv("jd_webhook_url");
   if (pv("jd_wecom_webhook_url")) WECOM_WEBHOOK_URL = pv("jd_wecom_webhook_url");
-  if (pv("jd_d_model")) MANUAL_D_MODEL = pv("jd_d_model");
-  if (pv("jd_d_brand")) MANUAL_D_BRAND = pv("jd_d_brand");
 }
 
 const STORE_KEY = "jd_full_last_upload_v3";
@@ -121,29 +114,8 @@ function notify(title, body, push) {
   localNotify(title, body);
 }
 
-
-// 面板网络失败每 5 秒重试，最多重试 20 次（约 100 秒）；只重试面板接口，通知推送不重试
-let PANEL_FAIL_NOTIFIED = false;
-function panelRetry(url, attemptFn) {
-  if (!url || url.indexOf("/api/v1/") < 0) return attemptFn();
-  let tries = 0;
-  const firstFail = (reason) => {
-    if (PANEL_FAIL_NOTIFIED) return;
-    PANEL_FAIL_NOTIFIED = true;
-    notify("❌ 京东 CK 上传失败", "👤 账号：" + (CURRENT_PIN || "未知账号") + "\n⚠️ 原因：" + reason + "\n💡 说明：后台每 5 秒重试一次，最多 20 次\n🕐 时间：" + nowText());
-  };
-  const run = () => attemptFn().then((r) => {
-    if (r && r.status >= 500 && tries < 20) { firstFail("面板返回 " + r.status); tries++; return new Promise((res) => setTimeout(res, 5000)).then(run); }
-    return r;
-  }, (e) => {
-    if (tries < 20) { firstFail(String(e && e.message ? e.message : e)); tries++; return new Promise((res) => setTimeout(res, 5000)).then(run); }
-    throw e;
-  });
-  return run();
-}
-
 function httpPost(url, headers, body) {
-  return panelRetry(url, () => new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     if (typeof $task !== "undefined") {
       $task.fetch({ url, method: "POST", headers, body }).then(
         (resp) => resolve({ status: resp.statusCode, body: resp.body }),
@@ -157,13 +129,13 @@ function httpPost(url, headers, body) {
     } else {
       reject(new Error("不支持的运行环境"));
     }
-  }));
+  });
 }
 
 
 
 function httpReq(method, url, headers, body) {
-  return panelRetry(url, () => new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     if (typeof $task !== "undefined") {
       $task.fetch({ url, method, headers, body }).then(
         (resp) => resolve({ status: resp.statusCode, body: resp.body }),
@@ -175,7 +147,7 @@ function httpReq(method, url, headers, body) {
         if (err) reject(err); else resolve({ status: resp.status, body: data });
       });
     } else reject(new Error("不支持的运行环境"));
-  }));
+  });
 }
 
 function canonicalPin(pin) {
@@ -198,84 +170,25 @@ function headerGet(headers, name) {
   return "";
 }
 
-function decodeLayers(s) {
-  let out = String(s || "");
-  for (let i = 0; i < 3; i++) {
-    try {
-      const d = decodeURIComponent(out);
-      if (d === out) break;
-      out = d;
-    } catch (e) { break; }
-  }
-  return out;
-}
-
 function bodyField(body, name) {
   if (!body || typeof body !== "string") return "";
-  // 表单/URL 查询格式 name=value&，或 JSON "name":"value"（含反斜杠转义）
+  // 表单格式 name=value& 或 JSON "name":"value"
   let m = body.match(new RegExp("(?:^|[&?])" + name + "=([^&]+)"));
   if (m) {
     try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
   }
-  m = body.match(new RegExp('\\\\?"' + name + '\\\\?"\\s*:\\s*\\\\?"([^"\\\\]+)\\\\?"'));
-  if (m) {
-    try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
-  }
+  m = body.match(new RegExp('"' + name + '"\\s*:\\s*"([^"]+)"'));
+  if (m) return m[1];
   return "";
 }
 
-// 设备字段可能在请求头、URL 查询参数、多层编码的请求体里，键名也可能变体
-function deviceField(headers, body, url, hay, name) {
-  const names = [name, name.replace(/_/g, "-"), name.replace(/^d_/, ""), name.replace(/_([a-z])/g, (_, c) => c.toUpperCase())];
-  let v = "";
-  for (const n of names) v = v || headerGet(headers, n);
-  const sources = [body, decodeLayers(body), url, decodeLayers(url), hay];
-  for (const n of names) {
-    for (const text of sources) {
-      if (v) break;
-      v = bodyField(text, n);
-    }
-    if (v) break;
-  }
-  return String(v || "").trim().replace(/^model\//i, "");
-}
-
-// 缺 d_model 时收集脱敏线索，用于定位京东当前把机型藏在哪里
-let DEVICE_CLUE = "";
-function deviceClue(body, url, ua) {
-  const text = [body, decodeLayers(body), url, decodeLayers(url)].join(" | ");
-  const hits = text.match(/(?:d_model|dModel|model|机型)[^&;"\\]{0,3}[:=][^&;,}\s]{1,60}/gi) || [];
-  const clue = hits.slice(0, 3).map((s) => s.slice(0, 70)).join(" / ");
-  const safeUa = String(ua || "").replace(/(pt_key|eid|token|uuid|oaid|psn|uid)=[^;]*/gi, "$1=***").slice(0, 320);
-  return "版本 wecom-v7\nUA：" + (safeUa || "空") + "\n机型线索：" + (clue || "无");
-}
-
-// 设备信息必须是明文：密文（长串 base64/十六进制、R4iS 开头）直接丢弃
+// 设备信息必须是明文：密文（长串 base64/十六进制、无空格无字母组合）直接丢弃
 function isPlainDevice(s) {
   if (!s || s.length > 40) return false;
-  if (/^R4iS/i.test(s)) return false;
-  if (!/^[A-Za-z0-9][A-Za-z0-9 .,_\-]*$/.test(s)) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._\-]*$/.test(s)) return false;
   if (/^[A-Fa-f0-9]{24,}$/.test(s)) return false;
   if (/^[A-Za-z0-9+/=]{24,}$/.test(s) && !s.includes(" ")) return false;
   return /[A-Za-z]/.test(s);
-}
-
-// 从京东 App UA 提取明文机型：优先 model/xxx，其次 WebKit 设备段或 iPhone/iPad 机型码
-function uaModel(ua) {
-  const patterns = [
-    /(?:^|;\s*)model\/([^;]+)/i,
-    /(?:^|;\s*)M\/([^;]+)/i,
-    /Android[^;]*;\s*([^;]+?)\s+Build\//i,
-    /(?:^|;\s*)((?:iphone|ipad)\d+,\d+)(?:;|$)/i,
-  ];
-  for (const re of patterns) {
-    const m = String(ua || "").match(re);
-    if (!m) continue;
-    let s = m[1].trim().replace(/^model\//i, "");
-    s = s.split(/\s+(?:network|addressid|aid|oaid|osVer|appBuild)\//i)[0].trim();
-    if (isPlainDevice(s)) return s;
-  }
-  return "";
 }
 
 // uuid 规范化为 32 位十六进制：已是该格式则保留，
@@ -317,8 +230,8 @@ function extractAll(headers, body, url) {
     uuid: headerGet(headers, "uuid") || bodyField(body, "uuid"),
     "x-api-eid-token": headerGet(headers, "x-api-eid-token") || bodyField(body, "eid"),
     "wg-sdk-token": headerGet(headers, "wg-sdk-token"),
-    d_brand: deviceField(headers, body, url, hay, "d_brand"),
-    d_model: deviceField(headers, body, url, hay, "d_model"),
+    d_brand: bodyField(body, "d_brand"),
+    d_model: bodyField(body, "d_model"),
     osVersion: bodyField(body, "osVersion"),
     build: bodyField(body, "build"),
     clientVersion: bodyField(body, "clientVersion"),
@@ -354,8 +267,8 @@ function extractAll(headers, body, url) {
     const m = hay.match(/(?:^|[^A-Za-z])unionId\\?"?\s*[:=]\s*\\?"?([A-Za-z0-9_\-]{10,64})/);
     if (m) fields.unionId = m[1];
   }
-  // area/lng/lat/d_model 还可能在 tttparams（带前缀的 base64 JSON）里
-  if (!fields.area || !fields.lng || !fields.lat || !fields.d_model) {
+  // area/lng/lat 还可能在 tttparams（带前缀的 base64 JSON）里
+  if (!fields.area || !fields.lng || !fields.lat) {
     const tm = hay.match(/tttparams[="':\s]+([A-Za-z0-9+/=_\-]{20,})/);
     if (tm) {
       try {
@@ -365,8 +278,6 @@ function extractAll(headers, body, url) {
         if (!fields.area) fields.area = obj.gps_area || obj.un_area || obj.lbsArea || obj.area || "";
         if (!fields.lng && obj.lng) fields.lng = String(obj.lng);
         if (!fields.lat && obj.lat) fields.lat = String(obj.lat);
-        if (!fields.d_model) fields.d_model = obj.d_model || obj.model || obj.dModel || "";
-        if (!fields.d_brand) fields.d_brand = obj.d_brand || obj.brand || "";
       } catch (e) {}
     }
   }
@@ -374,30 +285,15 @@ function extractAll(headers, body, url) {
   if (!isPlainDevice(fields.d_brand)) fields.d_brand = "";
   if (!isPlainDevice(fields.d_model)) fields.d_model = "";
   if (!fields.d_model && ua) {
-    fields.d_model = uaModel(ua);
-    // 兼容远端旧逻辑：UA 中独立分段的明文机型（如 "vivo y23l"）兜底
-    if (!fields.d_model) {
-      const seg = ua.split(";").map((s) => s.trim()).filter((s) =>
-        isPlainDevice(s) && (s.includes(" ") || /^(iphone|ipad)\d+,\d+$/i.test(s)) &&
-        !/^(jdapp|android|M\/|appBuild)/i.test(s) && !/^[\d.]+$/.test(s));
-      if (seg.length) fields.d_model = seg[seg.length - 1];
-    }
+    const seg = ua.split(";").map((s) => s.trim()).filter((s) =>
+      isPlainDevice(s) && s.includes(" ") &&
+      !/^(jdapp|android|iphone|ipad|M\/|appBuild)/i.test(s) && !/^[\d.]+$/.test(s));
+    if (seg.length) fields.d_model = seg[seg.length - 1];
   }
   if (!fields.d_brand) {
-    const brandFromModel = fields.d_model && fields.d_model.includes(" ")
-      ? fields.d_model.split(" ")[0] : "";
-    if (isPlainDevice(fields.partner) && !/^(jingdong|jd)$/i.test(fields.partner)) {
-      fields.d_brand = fields.partner;
-    } else if (isPlainDevice(brandFromModel)) {
-      fields.d_brand = brandFromModel;
-    } else if (isPlainDevice(fields.partner)) {
-      fields.d_brand = fields.partner;
-    }
+    if (isPlainDevice(fields.partner)) fields.d_brand = fields.partner;
+    else if (fields.d_model) fields.d_brand = fields.d_model.split(" ")[0];
   }
-  // 手动机型优先：京东某些版本只下发密文或不下发 d_model 时用它兜底
-  if (MANUAL_D_MODEL && isPlainDevice(MANUAL_D_MODEL)) fields.d_model = MANUAL_D_MODEL;
-  if (MANUAL_D_BRAND && isPlainDevice(MANUAL_D_BRAND)) fields.d_brand = MANUAL_D_BRAND;
-  DEVICE_CLUE = fields.d_model ? "" : deviceClue(body, url, ua);
 
   // UA 里能补的字段
   if (!fields.build) {
@@ -499,7 +395,7 @@ async function main() {
     if ((last.value === value || sameAccount) && !(f.unionId && !(last.value || "").includes("unionId=")) && now - (last.time || 0) < COOLDOWN_MS) {
       if (now - (last.notifyTime || 0) > 10 * 60 * 1000) {
         storeWrite(storeKey, JSON.stringify({ value: last.value || value, pt_pin: f.pt_pin, pt_key: f.pt_key, time: last.time, notifyTime: now }));
-        notify("♻️ 京东 CK 未变化", "👤 账号：" + pin + "\n💡 说明：pt_key 与上次相同，未重复上传" + (missing.length ? "\n🧩 参数：缺 " + missing.join("/") : "") + (DEVICE_CLUE ? "\n🔍 机型诊断：\n" + DEVICE_CLUE : "") + "\n🕐 时间：" + nowText());
+        notify("♻️ 京东 CK 未变化", "👤 账号：" + pin + "\n💡 说明：pt_key 与上次相同，未重复上传" + (missing.length ? "\n🧩 参数：缺 " + missing.join("/") : "") + "\n🕐 时间：" + nowText());
       }
       return;
     }
@@ -601,7 +497,7 @@ async function main() {
   }
 
   storeWrite(storeKey, JSON.stringify({ value: value, pt_pin: f.pt_pin, pt_key: f.pt_key, time: now, notifyTime: now, pushTime: now }));
-  notify("✅ 京东 CK 已更新", "👤 账号：" + remarks + "\n📦 面板：呆呆 · JD_COOKIE" + (missing.length ? "\n🧩 参数：缺 " + missing.join("/") + "，JDOOOK 可能跳过" : "\n🧩 参数：全参数齐全") + (handled ? "\n🔁 去重：已清理，只保留一条" : "\n🔁 去重：未确认，请看面板是否仍有重复") + (DEVICE_CLUE ? "\n🔍 机型诊断：\n" + DEVICE_CLUE : "") + "\n🕐 时间：" + nowText());
+  notify("✅ 京东 CK 已更新", "👤 账号：" + remarks + "\n📦 面板：呆呆 · JD_COOKIE" + (missing.length ? "\n🧩 参数：缺 " + missing.join("/") + "，JDOOOK 可能跳过" : "\n🧩 参数：全参数齐全") + (handled ? "\n🔁 去重：已清理，只保留一条" : "\n🔁 去重：未确认，请看面板是否仍有重复") + "\n🕐 时间：" + nowText());
 }
 
 main()
