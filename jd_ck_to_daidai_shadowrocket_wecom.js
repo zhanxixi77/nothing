@@ -1,5 +1,5 @@
-// 京东全参数抓取并上传呆呆面板（适配 JDOOOK 脚本库）2026.12.31.23.21
-// 适用于 FlClash / Surge / Shadowrocket / Loon / Quantumult X 的 http-request 脚本
+// 京东全参数抓取并上传呆呆面板（适配 JDOOOK 脚本库）2027.1.2
+// 适用于 FlClash / Surge / Shadowrocket / Loon / Quantumult X 的 请求拦截脚本
 // JDOOOK 需要的不只是 pt_key/pt_pin，还要 UA、uuid、eid_token 等设备指纹，
 // 本脚本从 api.m.jd.com 原生请求里把这些字段一起提取，拼成 JDOOOK 认的格式
 // 写入面板 JD_COOKIE 环境变量。
@@ -9,7 +9,7 @@ let PANEL_URL = "https://你的面板域名或IP:5700";
 let APP_KEY = "在这里填 app_key";
 let APP_SECRET = "在这里填 app_secret";
 let WEBHOOK_URL = "";
-// 企业微信群机器人 Webhook 地址（留空则使用上面的通用 WEBHOOK_URL）
+// 企业微信群机器人 Webhook 地址（留空则沿用上面的 WEBHOOK_URL）
 let WECOM_WEBHOOK_URL = "";
 
 // 也可以在 FlClash 模块参数里配置（推荐，换脚本不用重填）：
@@ -41,6 +41,8 @@ if (typeof $prefs !== "undefined") {
   if (pv("jd_client_secret")) APP_SECRET = pv("jd_client_secret");
   if (pv("jd_webhook_url")) WEBHOOK_URL = pv("jd_webhook_url");
   if (pv("jd_wecom_webhook_url")) WECOM_WEBHOOK_URL = pv("jd_wecom_webhook_url");
+  if (typeof PUSHPLUS_TOKEN !== "undefined" && pv("jd_pushplus_token")) PUSHPLUS_TOKEN = pv("jd_pushplus_token");
+  if (typeof PUSHPLUS_CHANNEL !== "undefined" && pv("jd_pushplus_channel")) PUSHPLUS_CHANNEL = pv("jd_pushplus_channel");
 }
 
 const STORE_KEY = "jd_full_last_upload_v3";
@@ -59,12 +61,13 @@ function storeWrite(key, value) {
 }
 
 const PUSH_PENDING = [];
-// 只有 FlClash 需要 TG/PushPlus 推送通知；iOS 客户端（小火箭/Surge/Loon/QX）不推送，只保留本地通知
+// 只有 FlClash 需要 电报/PushPlus 推送通知；苹果客户端（小火箭/Surge/Loon/QX）不推送，只保留本地通知
 const IS_IOS_CLIENT = (typeof $task !== "undefined") ||
   (typeof $environment !== "undefined" && $environment && /iOS|macOS|tvOS/i.test($environment.system || ""));
 let CURRENT_PIN = "";
+let LOCK_KEY = "";
 function localNotify(title, body) {
-  console.log("[JD] " + title + " " + body);
+  console.log("[京东] " + title + " " + body);
   if (typeof $notification !== "undefined" && $notification.post) {
     $notification.post(title, "", body);
   } else if (typeof $notify !== "undefined") {
@@ -78,44 +81,64 @@ function nowText() {
   return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 function notify(title, body, push) {
-  if (push === false) {
-    localNotify(title, body);
-    return;
-  }
-  const isWecom = Boolean(WECOM_WEBHOOK_URL);
-  const target = (WECOM_WEBHOOK_URL || WEBHOOK_URL).trim();
-  if (target) {
-    const label = isWecom ? "企业微信" : "Webhook";
-    // 企业微信群机器人使用 text 类型；msgtype 必须与 content 对应。
-    const payload = isWecom
-      ? { msgtype: "text", text: { content: title + "\n" + body } }
-      : { title: title, content: body, text: title + "\n" + body };
-    PUSH_PENDING.push(httpPost(
-      target,
-      { "Content-Type": "application/json" },
-      JSON.stringify(payload)
-    ).then((resp) => {
-      let parsed = null;
-      try { parsed = JSON.parse(resp.body); } catch (e) {}
-      const failed = resp.status < 200 || resp.status >= 300 ||
-        (isWecom && parsed && parsed.errcode !== 0);
-      if (failed) {
-        const detail = isWecom && parsed
-          ? "errcode=" + parsed.errcode + " " + (parsed.errmsg || "")
-          : "HTTP " + resp.status + " " + String(resp.body || "").slice(0, 100);
-        localNotify(label + " 推送失败", detail);
-      } else {
-        console.log("[JD] " + label + " 已受理");
-      }
-    }).catch((e) => {
-      localNotify(label + " 推送失败", String(e && e.message ? e.message : e));
-    }));
+  if (push !== false) {
+    const isWecom = Boolean(WECOM_WEBHOOK_URL);
+    const target = (WECOM_WEBHOOK_URL || WEBHOOK_URL || "").trim();
+    if (target) {
+      const label = isWecom ? "企业微信" : "Webhook";
+      // 企业微信群机器人只认 msgtype=text + text.content，成功时 errcode=0
+      const payload = JSON.stringify(isWecom
+        ? { msgtype: "text", text: { content: title + "\n" + body } }
+        : { title: title, content: body, text: title + "\n" + body });
+      let tries = 0;
+      const attempt = () => httpPost(target, { "Content-Type": "application/json" }, payload).then((resp) => {
+        console.log("[京东] " + label + " 通知状态码 " + resp.status);
+        if (resp.status >= 200 && resp.status < 300) {
+          if (isWecom) {
+            let parsed = null;
+            try { parsed = JSON.parse(resp.body); } catch (e) {}
+            if (parsed && parsed.errcode !== 0) {
+              localNotify(label + " 推送失败", "errcode=" + parsed.errcode + " " + (parsed.errmsg || ""));
+              return;
+            }
+          }
+          return;
+        }
+        if (tries < 50) { tries++; return new Promise((res) => setTimeout(res, 2000)).then(attempt); }
+        localNotify(label + " 推送失败", "HTTP " + resp.status + " " + String(resp.body || "").slice(0, 100));
+      }, (e) => {
+        if (tries < 50) { tries++; return new Promise((res) => setTimeout(res, 2000)).then(attempt); }
+        localNotify(label + " 推送失败", String(e && e.message ? e.message : e));
+      });
+      PUSH_PENDING.push(attempt());
+    }
   }
   localNotify(title, body);
 }
 
+
+// 面板网络失败每 5 秒重试，最多重试 20 次（约 100 秒）
+let PANEL_FAIL_NOTIFIED = false;
+function panelRetry(url, attemptFn) {
+  if (!url || url.indexOf("/api/v1/") < 0) return attemptFn();
+  let tries = 0;
+  const firstFail = (reason) => {
+    if (PANEL_FAIL_NOTIFIED) return;
+    PANEL_FAIL_NOTIFIED = true;
+    notify("❌ 京东 CK 上传失败", "👤 账号：" + (CURRENT_PIN || "未知账号") + "\n⚠️ 原因：" + reason + "\n💡 说明：后台每 5 秒重试一次，最多 20 次\n🕐 时间：" + nowText());
+  };
+  const run = () => attemptFn().then((r) => {
+    if (r && r.status >= 500 && tries < 20) { firstFail("面板返回 " + r.status); tries++; return new Promise((res) => setTimeout(res, 5000)).then(run); }
+    return r;
+  }, (e) => {
+    if (tries < 20) { firstFail(String(e && e.message ? e.message : e)); tries++; return new Promise((res) => setTimeout(res, 5000)).then(run); }
+    throw e;
+  });
+  return run();
+}
+
 function httpPost(url, headers, body) {
-  return new Promise((resolve, reject) => {
+  return panelRetry(url, () => new Promise((resolve, reject) => {
     if (typeof $task !== "undefined") {
       $task.fetch({ url, method: "POST", headers, body }).then(
         (resp) => resolve({ status: resp.statusCode, body: resp.body }),
@@ -129,13 +152,13 @@ function httpPost(url, headers, body) {
     } else {
       reject(new Error("不支持的运行环境"));
     }
-  });
+  }));
 }
 
 
 
 function httpReq(method, url, headers, body) {
-  return new Promise((resolve, reject) => {
+  return panelRetry(url, () => new Promise((resolve, reject) => {
     if (typeof $task !== "undefined") {
       $task.fetch({ url, method, headers, body }).then(
         (resp) => resolve({ status: resp.statusCode, body: resp.body }),
@@ -147,7 +170,7 @@ function httpReq(method, url, headers, body) {
         if (err) reject(err); else resolve({ status: resp.status, body: data });
       });
     } else reject(new Error("不支持的运行环境"));
-  });
+  }));
 }
 
 function canonicalPin(pin) {
@@ -185,7 +208,7 @@ function bodyField(body, name) {
 // 设备信息必须是明文：密文（长串 base64/十六进制、无空格无字母组合）直接丢弃
 function isPlainDevice(s) {
   if (!s || s.length > 40) return false;
-  if (!/^[A-Za-z0-9][A-Za-z0-9 ._\-]*$/.test(s)) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9 .,_\-]*$/.test(s)) return false;
   if (/^[A-Fa-f0-9]{24,}$/.test(s)) return false;
   if (/^[A-Za-z0-9+/=]{24,}$/.test(s) && !s.includes(" ")) return false;
   return /[A-Za-z]/.test(s);
@@ -218,10 +241,10 @@ function extractAll(headers, body, url) {
   const mPin = cookie.match(/pt_pin=([^;\s]+)/);
   if (!mKey || !mPin || mKey[1].length < 10 || mKey[1] === "app_open") return null;
 
-  // UA 整段保留，ep 就在里面，不要裁剪（JDOOOK README 要求）
+  // UA 整段保留，ep 就在里面，不要裁剪（JDOOOK 说明文档要求）
   const ua = headerGet(headers, "User-Agent");
-  // 只认京东 App 的请求：微信小程序/H5 的 UA 是 Mozilla...MicroMessenger，
-  // 它的 pt_key 不是 App 登录态，上传会覆盖面板里有效的 App CK
+  // 只认京东应用 的请求：微信小程序/H5 的 UA 是 Mozilla...MicroMessenger，
+  // 它的 pt_key 不是 应用登录态，上传会覆盖面板里有效的应用 CK
   if (!ua.startsWith("jdapp;")) return null;
   const fields = {
     pt_key: mKey[1].replace(/[,;]+$/, ""),
@@ -254,7 +277,7 @@ function extractAll(headers, body, url) {
     const m = hay.match(/(?:lat|latitude)["'=:\s]+(-?\d+\.\d+)/i);
     fields.lat = m ? m[1] : "";
   }
-  // eid/wg token 兜底：从请求体/URL 里按格式直接匹配
+  // eid/wg 令牌 兜底：从请求体/URL 里按格式直接匹配
   if (!/^jdd/.test(fields["x-api-eid-token"] || "")) {
     const m = hay.match(/\b(jdd\d{2}[A-Za-z0-9_\-]{90,390})\b/);
     if (m && !m[1].startsWith("jdd01")) fields["x-api-eid-token"] = m[1];
@@ -281,13 +304,13 @@ function extractAll(headers, body, url) {
       } catch (e) {}
     }
   }
-  // d_brand/d_model 只要明文，密文丢弃后尝试从 UA / partner 补
+  // d_brand/d_model 只要明文，密文丢弃后尝试从 UA / 合作方字段补
   if (!isPlainDevice(fields.d_brand)) fields.d_brand = "";
   if (!isPlainDevice(fields.d_model)) fields.d_model = "";
   if (!fields.d_model && ua) {
     const seg = ua.split(";").map((s) => s.trim()).filter((s) =>
-      isPlainDevice(s) && s.includes(" ") &&
-      !/^(jdapp|android|iphone|ipad|M\/|appBuild)/i.test(s) && !/^[\d.]+$/.test(s));
+      isPlainDevice(s) && (s.includes(" ") || /^(iphone|ipad)\d+,\d+$/i.test(s)) &&
+      !/^(jdapp|android|M\/|appBuild)/i.test(s) && !/^[\d.]+$/.test(s));
     if (seg.length) fields.d_model = seg[seg.length - 1];
   }
   if (!fields.d_brand) {
@@ -318,7 +341,7 @@ async function main() {
   let f = extractAll(headers, body, $request.url || "");
   if (!f) {
     // 京东小哥小程序后端 qiwei-front.jdl.com 的 signIn/join 请求没 pt_pin，
-    // 只抓 unionId 缓存，30 分钟内打开京东 App 时合并写 KDXG_UNIONID
+    // 只抓 unionId 缓存，30 分钟内打开京东应用 时合并写 KDXG_UNIONID
     let hay = body + "&" + ($request.url || "");
     try { hay = decodeURIComponent(hay); } catch (e) {}
     const m = hay.match(/(?:^|[^A-Za-z])unionId\\?"?\s*[:=]\s*\\?"?([A-Za-z0-9_\-]{10,64})/);
@@ -327,7 +350,7 @@ async function main() {
       try { prev = JSON.parse(storeRead("jd_pending_unionid") || "{}"); } catch (e) {}
       if (prev.value !== m[1]) {
         storeWrite("jd_pending_unionid", JSON.stringify({ value: m[1], time: Date.now() }));
-        notify("📦 unionId 已抓到", "💡 说明：已缓存，请在 30 分钟内打开京东 App，自动写入 KDXG_UNIONID\n🕐 时间：" + nowText());
+        notify("📦 京东小哥标识已抓到", "💡 说明：已缓存，请在 30 分钟内打开京东应用，自动写入 KDXG_UNIONID\n🕐 时间：" + nowText());
       }
     }
     return;
@@ -361,7 +384,7 @@ async function main() {
     const nowCfg = Date.now();
     if (nowCfg - Number(storeRead("jd_full_last_cfg_notify") || 0) > 10 * 60 * 1000) {
       storeWrite("jd_full_last_cfg_notify", String(nowCfg));
-      notify("⚙️ 京东 CK 未配置", "请先在模块设置里填 panel_url / app_key / app_secret");
+      notify("⚙️ 京东 CK 未配置", "请先在模块设置里填面板地址 panel_url、应用编号 app_key、应用密钥 app_secret");
     }
     return;
   }
@@ -392,9 +415,9 @@ async function main() {
     // 同账号去重：pt_key 没变就不重复上传（UA 里的 ep 时间戳、经纬度
     // 每次都变，不能因此反复更新面板、生成多条 CK）
     const sameAccount = canonicalPin(last.pt_pin || "") === pin && last.pt_key === f.pt_key;
-    if ((last.value === value || sameAccount) && !(f.unionId && !(last.value || "").includes("unionId=")) && now - (last.time || 0) < COOLDOWN_MS) {
+    if ((last.value === value || sameAccount) && !(f.unionId && !(last.value || "").includes("unionId=")) && now - (last.time || 0) < COOLDOWN_MS && (last.full || missing.length)) {
       if (now - (last.notifyTime || 0) > 10 * 60 * 1000) {
-        storeWrite(storeKey, JSON.stringify({ value: last.value || value, pt_pin: f.pt_pin, pt_key: f.pt_key, time: last.time, notifyTime: now }));
+        storeWrite(storeKey, JSON.stringify({ value: last.value || value, pt_pin: f.pt_pin, pt_key: f.pt_key, time: last.time, notifyTime: now, full: last.full }));
         notify("♻️ 京东 CK 未变化", "👤 账号：" + pin + "\n💡 说明：pt_key 与上次相同，未重复上传" + (missing.length ? "\n🧩 参数：缺 " + missing.join("/") : "") + "\n🕐 时间：" + nowText());
       }
       return;
@@ -406,6 +429,7 @@ async function main() {
   const lockKey = "jd_full_upload_lock_" + pin;
   const lockAt = Number(storeRead(lockKey) || 0);
   if (now - lockAt < 20 * 1000) return;
+  LOCK_KEY = lockKey;
   storeWrite(lockKey, String(now));
 
   const remarks = pin;
@@ -420,7 +444,7 @@ async function main() {
   const auth = { "Content-Type": "application/json", Authorization: "Bearer " + token };
 
   // 面板侧去重：查同名同备注条目，保留一条按 id 更新并自动启用，其余删除。
-  // 返回 true 表示已按 id 更新（不用再走 merge）；查不到条目或接口不通返回 false。
+  // 返回成功表示已按 id 更新（不用再走合并写入）；查不到条目或接口不通返回失败。
   async function panelCleanup() {
     const listResp = await httpReq("GET",
       base + "/api/v1/envs?all=true&name=JD_COOKIE", auth, "");
@@ -462,7 +486,7 @@ async function main() {
           envs: [{ name: "JD_COOKIE", value: value, remarks: remarks, enabled: true }],
         }));
     } catch (e) {}
-    // merge 之后再清一遍：万一刚才并发又建出重复，这里收尾删掉。
+    // 合并写入之后再清一遍：万一刚才并发又建出重复，这里收尾删掉。
     try { handled = await panelCleanup(); } catch (e) {}
   }
 
@@ -496,7 +520,7 @@ async function main() {
     } catch (e) {}
   }
 
-  storeWrite(storeKey, JSON.stringify({ value: value, pt_pin: f.pt_pin, pt_key: f.pt_key, time: now, notifyTime: now, pushTime: now }));
+  storeWrite(storeKey, JSON.stringify({ value: value, pt_pin: f.pt_pin, pt_key: f.pt_key, time: now, notifyTime: now, pushTime: now, full: !missing.length }));
   notify("✅ 京东 CK 已更新", "👤 账号：" + remarks + "\n📦 面板：呆呆 · JD_COOKIE" + (missing.length ? "\n🧩 参数：缺 " + missing.join("/") + "，JDOOOK 可能跳过" : "\n🧩 参数：全参数齐全") + (handled ? "\n🔁 去重：已清理，只保留一条" : "\n🔁 去重：未确认，请看面板是否仍有重复") + "\n🕐 时间：" + nowText());
 }
 
@@ -505,6 +529,7 @@ main()
     notify("❌ 京东 CK 上传失败", "👤 账号：" + (CURRENT_PIN || "未知账号") + "\n⚠️ 原因：" + String(e && e.message ? e.message : e) + "\n🕐 时间：" + nowText());
   })
   .finally(async () => {
+    if (LOCK_KEY) { try { storeWrite(LOCK_KEY, "0"); } catch (e) {} }
     try { await Promise.all(PUSH_PENDING); } catch (e) {}
     $done({});
   });
